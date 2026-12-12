@@ -1,7 +1,6 @@
 package com.vibehud;
 
 import com.mojang.brigadier.arguments.IntegerArgumentType;
-import com.mojang.brigadier.arguments.StringArgumentType;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
@@ -12,14 +11,10 @@ import net.fabricmc.fabric.api.client.rendering.v1.hud.VanillaHudElements;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.option.KeyBinding;
 import net.minecraft.client.util.InputUtil;
-import net.minecraft.text.ClickEvent;
-import net.minecraft.text.Style;
 import net.minecraft.text.Text;
 import net.minecraft.util.Formatting;
 import net.minecraft.util.Identifier;
 import org.lwjgl.glfw.GLFW;
-
-import java.net.URI;
 
 import static net.fabricmc.fabric.api.client.command.v2.ClientCommandManager.argument;
 import static net.fabricmc.fabric.api.client.command.v2.ClientCommandManager.literal;
@@ -28,35 +23,34 @@ public class VibeHudClient implements ClientModInitializer {
     public static final String ID = "vibehud";
 
     private static Config cfg;
-    private static SpotifyAuth auth;
-    private static SpotifyApi api;
+    private static MediaReader media;
     private static LyricsService lyrics;
     private static AlbumArt art;
+    private static HudRenderer renderer;
 
+    private static boolean openEditor = false;
     private static long lastMsgAt = 0;
     private static String lastMsg = "";
 
     @Override
     public void onInitializeClient() {
         cfg = Config.load();
-        auth = new SpotifyAuth(cfg);
-        api = new SpotifyApi(auth);
+        media = new MediaReader();
         lyrics = new LyricsService();
         art = new AlbumArt();
 
-        api.onTrackChange = t -> {
-            art.load(t.artUrl());
+        media.onTrackChange = t -> {
+            art.clear();
             lyrics.load(t);
         };
-        api.onMessage = VibeHudClient::chatThrottled;
-        api.start();
+        media.onArt = art::loadBytes;
+        media.onMessage = VibeHudClient::chatThrottled;
+        media.start();
 
-        // HUD
-        HudRenderer renderer = new HudRenderer(cfg, api, lyrics, art);
+        renderer = new HudRenderer(cfg, media, lyrics, art);
         HudElementRegistry.attachElementAfter(VanillaHudElements.SUBTITLES,
                 Identifier.of(ID, "hud"), (ctx, tick) -> renderer.render(ctx, tick));
 
-        // Keybinds
         KeyBinding.Category cat = KeyBinding.Category.create(Identifier.of(ID, "keys"));
         KeyBinding kPlay = KeyBindingHelper.registerKeyBinding(new KeyBinding(
                 "key.vibehud.playpause", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_BACKSLASH, cat));
@@ -64,13 +58,20 @@ public class VibeHudClient implements ClientModInitializer {
                 "key.vibehud.next", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_RIGHT_BRACKET, cat));
         KeyBinding kPrev = KeyBindingHelper.registerKeyBinding(new KeyBinding(
                 "key.vibehud.prev", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_LEFT_BRACKET, cat));
+        KeyBinding kEdit = KeyBindingHelper.registerKeyBinding(new KeyBinding(
+                "key.vibehud.edit", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_UNKNOWN, cat));
         KeyBinding kToggle = KeyBindingHelper.registerKeyBinding(new KeyBinding(
                 "key.vibehud.toggle", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_UNKNOWN, cat));
 
         ClientTickEvents.END_CLIENT_TICK.register(mc -> {
-            while (kPlay.wasPressed()) api.playPause();
-            while (kNext.wasPressed()) api.next();
-            while (kPrev.wasPressed()) api.previous();
+            while (kPlay.wasPressed()) media.playPause();
+            while (kNext.wasPressed()) media.next();
+            while (kPrev.wasPressed()) media.previous();
+            while (kEdit.wasPressed()) openEditor = true;
+            if (openEditor) {
+                openEditor = false;
+                mc.setScreen(new VibeEditScreen(cfg, renderer));
+            }
             while (kToggle.wasPressed()) {
                 boolean on = !(cfg.card || cfg.pill || cfg.lyrics);
                 cfg.card = on;
@@ -81,7 +82,7 @@ public class VibeHudClient implements ClientModInitializer {
         });
 
         ClientPlayConnectionEvents.JOIN.register((handler, sender, mc) -> {
-            if (!auth.isLoggedIn()) chat("Not connected to Spotify. Type /vibe help to get started.");
+            if (!MediaReader.supported()) chat("VibeHUD only reads media on Windows.");
         });
 
         registerCommands();
@@ -92,46 +93,30 @@ public class VibeHudClient implements ClientModInitializer {
                 dispatcher.register(literal("vibe")
                         .then(literal("help").executes(ctx -> {
                             var s = ctx.getSource();
-                            s.sendFeedback(Text.literal("VibeHUD setup:").formatted(Formatting.GREEN));
-                            s.sendFeedback(Text.literal("1. Create an app at developer.spotify.com/dashboard"));
-                            s.sendFeedback(Text.literal("2. Redirect URI: " + SpotifyAuth.REDIRECT));
-                            s.sendFeedback(Text.literal("3. /vibe clientid <your client id>"));
-                            s.sendFeedback(Text.literal("4. /vibe login  (click the link)"));
-                            s.sendFeedback(Text.literal("Other: /vibe card|pill|lyrics, /vibe offset <ms>, /vibe logout"));
+                            s.sendFeedback(Text.literal("VibeHUD shows whatever Windows says is playing.").formatted(Formatting.GREEN));
+                            s.sendFeedback(Text.literal("/vibe now - show what it currently detects"));
+                            s.sendFeedback(Text.literal("/vibe move - drag the HUD parts, /vibe resetpos"));
+                            s.sendFeedback(Text.literal("/vibe card | pill | lyrics - toggle parts"));
+                            s.sendFeedback(Text.literal("/vibe offset <ms> - shift lyric timing"));
                             s.sendFeedback(Text.literal("Keys: \\ play/pause, ] next, [ previous (rebindable)"));
                             return 1;
                         }))
-                        .then(literal("clientid").then(argument("id", StringArgumentType.word()).executes(ctx -> {
-                            cfg.clientId = StringArgumentType.getString(ctx, "id").trim();
-                            cfg.save();
-                            ctx.getSource().sendFeedback(Text.literal("Client ID saved. Now run /vibe login"));
-                            return 1;
-                        })))
-                        .then(literal("login").executes(ctx -> {
-                            if (cfg.clientId == null || cfg.clientId.isEmpty()) {
-                                ctx.getSource().sendFeedback(Text.literal("Set your client ID first: /vibe clientid <id>")
-                                        .formatted(Formatting.RED));
-                                return 0;
-                            }
-                            try {
-                                String url = auth.beginLogin(msg -> {
-                                    chat(msg);
-                                    api.pollSoon();
-                                });
-                                Text link = Text.literal("[Click here to log in to Spotify]").setStyle(Style.EMPTY
-                                        .withClickEvent(new ClickEvent.OpenUrl(URI.create(url)))
-                                        .withUnderline(true)
-                                        .withColor(Formatting.GREEN));
-                                ctx.getSource().sendFeedback(link);
-                            } catch (Exception e) {
-                                ctx.getSource().sendFeedback(Text.literal("Could not start login: " + e.getMessage())
-                                        .formatted(Formatting.RED));
-                            }
+                        .then(literal("now").executes(ctx -> {
+                            MediaReader.Track t = media.track();
+                            ctx.getSource().sendFeedback(Text.literal(t == null
+                                    ? "Nothing detected. Play something in Spotify / your browser."
+                                    : "Detected: " + t.artist() + " - " + t.title()
+                                    + (media.isPlaying() ? " (playing)" : " (paused)")));
                             return 1;
                         }))
-                        .then(literal("logout").executes(ctx -> {
-                            auth.logout();
-                            ctx.getSource().sendFeedback(Text.literal("Logged out of Spotify."));
+                        .then(literal("move").executes(ctx -> {
+                            openEditor = true;
+                            return 1;
+                        }))
+                        .then(literal("resetpos").executes(ctx -> {
+                            cfg.cardX = cfg.cardY = cfg.pillX = cfg.pillY = cfg.lyricsX = cfg.lyricsY = 0;
+                            cfg.save();
+                            ctx.getSource().sendFeedback(Text.literal("HUD positions reset."));
                             return 1;
                         }))
                         .then(literal("card").executes(ctx -> {

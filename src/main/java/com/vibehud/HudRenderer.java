@@ -18,11 +18,13 @@ public class HudRenderer {
     private static final int DIM = 0xFF7A7A7A;
 
     private final Config cfg;
-    private final SpotifyApi api;
+    private final MediaReader api;
     private final LyricsService lyrics;
     private final AlbumArt art;
+    public volatile boolean editing = false;
+    private static final MediaReader.Track DEMO = new MediaReader.Track("demo", "Snowman", "Sia", "", 171000);
 
-    public HudRenderer(Config cfg, SpotifyApi api, LyricsService lyrics, AlbumArt art) {
+    public HudRenderer(Config cfg, MediaReader api, LyricsService lyrics, AlbumArt art) {
         this.cfg = cfg;
         this.api = api;
         this.lyrics = lyrics;
@@ -30,22 +32,40 @@ public class HudRenderer {
     }
 
     public void render(DrawContext c, RenderTickCounter tick) {
-        SpotifyApi.Track t = api.track();
-        if (t == null) return;
+        MediaReader.Track t = api.track();
         long pos = api.progressMs();
+        if (t == null) {
+            if (!editing) return;
+            t = DEMO;
+            pos = 41000;
+        }
         int W = c.getScaledWindowWidth();
         int H = c.getScaledWindowHeight();
-        if (cfg.lyrics) drawLyrics(c, pos, W, H);
-        if (cfg.pill) drawPill(c, t, pos, W);
-        if (cfg.card) drawCard(c, t, pos, W, H);
+        if (cfg.lyrics || editing) drawLyrics(c, pos, W, H);
+        if (cfg.pill || editing) drawPill(c, t, pos, W);
+        if (cfg.card || editing) drawCard(c, t, pos, W, H);
+    }
+
+    // hit boxes for the layout editor: {x, y, w, h}
+    public int[] cardBounds(int W, int H) {
+        return new int[]{W - 172 - 6 + cfg.cardX, H - 46 - 6 + cfg.cardY, 172, 46};
+    }
+
+    public int[] pillBounds(int W) {
+        int w = Math.min(290, W - 20);
+        return new int[]{(W - w) / 2 + cfg.pillX, 6 + cfg.pillY, w, 44};
+    }
+
+    public int[] lyricsBounds(int W, int H) {
+        return new int[]{(int) (W * 0.06) + cfg.lyricsX, (int) (H * 0.58) + cfg.lyricsY, (int) (W * 0.88), (int) (H * 0.18)};
     }
 
     // ---------------------------------------------------------------- card (bottom-right)
 
-    private void drawCard(DrawContext c, SpotifyApi.Track t, long pos, int W, int H) {
+    private void drawCard(DrawContext c, MediaReader.Track t, long pos, int W, int H) {
         TextRenderer tr = MinecraftClient.getInstance().textRenderer;
         int w = 172, h = 46;
-        int x = W - w - 6, y = H - h - 6;
+        int x = W - w - 6 + cfg.cardX, y = H - h - 6 + cfg.cardY;
 
         rrect(c, x, y, w, h, 3, 0xDD121212);
         drawArt(c, x + 5, y + 5, 36);
@@ -69,10 +89,10 @@ public class HudRenderer {
 
     // ---------------------------------------------------------------- pill (top-center)
 
-    private void drawPill(DrawContext c, SpotifyApi.Track t, long pos, int W) {
+    private void drawPill(DrawContext c, MediaReader.Track t, long pos, int W) {
         TextRenderer tr = MinecraftClient.getInstance().textRenderer;
         int w = Math.min(290, W - 20), h = 44;
-        int x = (W - w) / 2, y = 6;
+        int x = (W - w) / 2 + cfg.pillX, y = 6 + cfg.pillY;
 
         rrect(c, x - 1, y - 1, w + 2, h + 2, 4, 0x66FFC832);
         rrect(c, x, y, w, h, 4, 0xE6161410);
@@ -129,23 +149,29 @@ public class HudRenderer {
 
     private void drawLyrics(DrawContext c, long pos, int W, int H) {
         List<LyricsService.Line> L = lyrics.lines();
-        if (L.isEmpty()) return;
+        float leftX = W * 0.06f + cfg.lyricsX, rightX = W * 0.56f + cfg.lyricsX;
+        float upY = H * 0.60f + cfg.lyricsY, lowY = H * 0.70f + cfg.lyricsY;
+
+        if (L.isEmpty()) {
+            if (!editing) return;
+            drawSung(c, new WordPos(new String[]{"I", "want", "you", "to", "know"}, 4, 0.5f), leftX, upY, 1.5f);
+            drawScaled(c, "Can't hold me close, baby", rightX, lowY, 1.2f, 0x99FFFFFF);
+            return;
+        }
         long p = pos + cfg.lyricsOffsetMs;
         int i = lyrics.indexAt(p);
         if (i < 0) return;
 
         boolean left = i % 2 == 0;
-        float leftX = W * 0.06f, rightX = W * 0.56f;
-
         if (i + 1 < L.size() && !L.get(i + 1).text().isBlank()) {
-            drawScaled(c, L.get(i + 1).text(), left ? rightX : leftX, H * 0.70f, 1.2f, 0x99FFFFFF);
+            drawScaled(c, L.get(i + 1).text(), left ? rightX : leftX, lowY, 1.2f, 0x99FFFFFF);
         }
 
         LyricsService.Line cur = L.get(i);
         if (cur.text().isBlank()) return;
         long nextStart = i + 1 < L.size() ? L.get(i + 1).startMs() : 0;
         WordPos wp = wordPos(cur, p, nextStart);
-        drawSung(c, wp, left ? leftX : rightX, H * 0.60f, 1.5f);
+        drawSung(c, wp, left ? leftX : rightX, upY, 1.5f);
     }
 
     private void drawSung(DrawContext c, WordPos wp, float x, float y, float s) {

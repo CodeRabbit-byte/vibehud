@@ -32,7 +32,7 @@ public class LyricsService {
         return lines;
     }
 
-    public void load(SpotifyApi.Track t) {
+    public void load(MediaReader.Track t) {
         lines = List.of();
         forTrack = t.id();
         String id = t.id();
@@ -59,11 +59,11 @@ public class LyricsService {
         return ans;
     }
 
-    private List<Line> fetch(SpotifyApi.Track t) throws Exception {
+    private List<Line> fetch(MediaReader.Track t) throws Exception {
         String get = "https://lrclib.net/api/get?track_name=" + enc(t.title())
                 + "&artist_name=" + enc(t.artist())
                 + "&album_name=" + enc(t.album())
-                + "&duration=" + (t.durationMs() / 1000);
+                + (t.durationMs() > 0 ? "&duration=" + (t.durationMs() / 1000) : "");
         HttpResponse<String> res = http.send(req(get), HttpResponse.BodyHandlers.ofString());
         if (res.statusCode() == 200) {
             String synced = synced(JsonParser.parseString(res.body()).getAsJsonObject());
