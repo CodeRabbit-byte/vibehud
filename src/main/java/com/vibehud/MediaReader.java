@@ -30,6 +30,7 @@ public class MediaReader {
     private volatile long sampleAt;
     private volatile Process proc;
     private volatile BufferedWriter stdin;
+    public volatile String artStatus = "no art received yet";
     private String lastId = "";
 
     public Consumer<Track> onTrackChange = t -> {
@@ -160,7 +161,7 @@ public class MediaReader {
                 stdin = new BufferedWriter(new OutputStreamWriter(p.getOutputStream(), StandardCharsets.UTF_8));
                 try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
                     String line;
-                    while ((line = r.readLine()) != null) handle(line);
+                    while ((line = readBoundedLine(r)) != null) if (!line.isEmpty()) handle(line);
                 }
             } catch (Exception e) {
                 onMessage.accept("PowerShell media reader failed: " + e.getMessage());
@@ -178,12 +179,37 @@ public class MediaReader {
         }
     }
 
+    /** Longest line accepted from the helper: an 8 MB cover in Base64 plus a little JSON. */
+    private static final int MAX_LINE = 12 * 1024 * 1024;
+
+    /** Like readLine, but a line longer than MAX_LINE is skipped instead of filling the game's memory. */
+    private static String readBoundedLine(BufferedReader r) throws java.io.IOException {
+        StringBuilder sb = new StringBuilder();
+        boolean tooLong = false;
+        int c;
+        while ((c = r.read()) != -1) {
+            if (c == '\n') return tooLong ? "" : sb.toString();
+            if (c == '\r') continue;
+            if (!tooLong) {
+                if (sb.length() >= MAX_LINE) { tooLong = true; sb.setLength(0); sb.trimToSize(); }
+                else sb.append((char) c);
+            }
+        }
+        return sb.length() > 0 && !tooLong ? sb.toString() : null;
+    }
+
     private void handle(String line) {
         try {
             JsonObject j = JsonParser.parseString(line).getAsJsonObject();
             String type = str(j, "type");
             if (type.equals("art")) {
-                onArt.accept(Base64.getDecoder().decode(str(j, "data")));
+                byte[] img = Base64.getDecoder().decode(str(j, "data"));
+                artStatus = "received " + img.length + " bytes";
+                onArt.accept(img);
+                return;
+            }
+            if (type.equals("dbg")) {
+                artStatus = str(j, "msg");
                 return;
             }
             if (type.equals("error")) {

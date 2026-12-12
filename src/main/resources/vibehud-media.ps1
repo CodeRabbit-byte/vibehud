@@ -32,16 +32,36 @@ function Pick-Session {
     return $mgr.GetCurrentSession()
 }
 
+$DRType = [Windows.Storage.Streams.DataReader, Windows.Storage.Streams, ContentType = WindowsRuntime]
+
+function Dbg($m) {
+    $out.WriteLine((@{ type = 'dbg'; msg = [string]$m } | ConvertTo-Json -Compress))
+}
+
 function Get-Thumb($props) {
+    $ref = $props.Thumbnail
+    if (-not $ref) { Dbg 'app gives no thumbnail'; return $null }
+    $stream = $null
+    try { $stream = Await ($ref.OpenReadAsync()) $StreamType } catch { Dbg ('open failed: ' + $_.Exception.Message); return $null }
+    if (-not $stream) { Dbg 'thumbnail stream is null'; return $null }
+    # covers can come from any app or web page: refuse huge ones instead of reading them into memory
+    if ([uint64]$stream.Size -gt 8MB) { Dbg ('thumbnail too large: ' + $stream.Size + ' bytes'); return $null }
     try {
-        $ref = $props.Thumbnail
-        if (-not $ref) { return $null }
-        $stream = Await ($ref.OpenReadAsync()) $StreamType
         $net = [System.IO.WindowsRuntimeStreamExtensions]::AsStreamForRead($stream)
         $ms = New-Object System.IO.MemoryStream
         $net.CopyTo($ms)
-        return [Convert]::ToBase64String($ms.ToArray())
-    } catch { return $null }
+        if ($ms.Length -gt 0) { return [Convert]::ToBase64String($ms.ToArray()) }
+    } catch { Dbg ('stream read failed: ' + $_.Exception.Message) }
+    try {
+        $size = [uint32]$stream.Size
+        $dr = $DRType::new($stream)
+        [void](Await ($dr.LoadAsync($size)) ([uint32]))
+        $bytes = New-Object byte[] $size
+        $dr.ReadBytes($bytes)
+        if ($bytes.Length -gt 0) { return [Convert]::ToBase64String($bytes) }
+    } catch { Dbg ('datareader failed: ' + $_.Exception.Message) }
+    Dbg 'thumbnail empty'
+    return $null
 }
 
 $stdin = New-Object System.IO.StreamReader([Console]::OpenStandardInput())
@@ -91,7 +111,7 @@ while ($true) {
 
             $key = [string]$props.Title + '|' + [string]$props.Artist
             if ($key -ne $artKey) { $artKey = $key; $artTries = 0; $artSent = $false }
-            if (-not $artSent -and $artTries -lt 4) {
+            if (-not $artSent -and $artTries -lt 15) {
                 $artTries++
                 $b64 = Get-Thumb $props
                 if ($b64) {
